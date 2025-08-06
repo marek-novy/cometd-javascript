@@ -34,11 +34,13 @@ export class WebSocketTransport extends Transport {
         this.#webSocketSupported = true;
         if (init) {
             this.#webSocketConnected = false;
-        }
-        this.#stickyReconnect = true;
-        if (init) {
+            // Clean up any existing context to prevent memory leaks
+            if (this.#context) {
+                this.#cleanupWebSocket(this.#context);
+            }
             this.#context = null;
         }
+        this.#stickyReconnect = true;
         this.#connecting = null;
         this.#connected = false;
     };
@@ -103,6 +105,11 @@ export class WebSocketTransport extends Transport {
         // may take time, along with a user-triggered publish.
         // Early return if we are already connecting.
         if (this.#connecting) {
+            // Clean up any abandoned connecting context to prevent memory leaks
+            if (this.#connecting !== context && this.#connecting.webSocket) {
+                this.debug("Transport", this.type, "cleaning up abandoned connecting context");
+                this.#cleanupWebSocket(this.#connecting);
+            }
             return;
         }
 
@@ -382,6 +389,12 @@ export class WebSocketTransport extends Transport {
                 this._notifyFailure(envelope.onFailure, context, envelope.messages, failure);
             }
         }
+
+        // Clean up WebSocket only if it hasn't been cleaned yet
+        // (avoids double cleanup when called from #forceClose)
+        if (context && context.webSocket && !context.webSocket._cometdCleaned) {
+            this.#cleanupWebSocket(context);
+        }
     };
 
     accept(version, crossDomain, url) {
@@ -395,14 +408,55 @@ export class WebSocketTransport extends Transport {
         this.#send(this.#context, envelope, metaConnect);
     };
 
+    #cleanupWebSocket(context) {
+        if (!context || !context.webSocket) {
+            return;
+        }
+
+        const ws = context.webSocket;
+
+        // Prevent double cleanup to avoid race conditions
+        if (ws._cometdCleaned) {
+            return;
+        }
+        ws._cometdCleaned = true;
+
+        try {
+            // Clear all event handlers to break circular references
+            ws.onopen = null;
+            ws.onclose = null;
+            ws.onerror = null;
+            ws.onmessage = null;
+
+            // Close WebSocket if still open
+            if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+                ws.close(1000, 'Transport cleanup');
+            }
+
+        } catch (cleanupError) {
+            this.debug("Transport", this.type, "error during WebSocket cleanup:", cleanupError.message || cleanupError);
+        }
+
+        // Clear the WebSocket reference
+        context.webSocket = null;
+
+        // Clean up any pending connect timer
+        if (context.connectTimer) {
+            this.clearTimeout(context.connectTimer);
+            context.connectTimer = null;
+        }
+    }
+
     #webSocketClose(context, code, reason) {
         try {
-            if (context.webSocket) {
+            if (context && context.webSocket) {
                 context.webSocket.close(code, reason);
             }
         } catch (x) {
-            this.debug(x);
+            this.debug("Transport", this.type, "error closing WebSocket:", x.message || x);
         }
+        // Always clean up, regardless of close success/failure
+        this.#cleanupWebSocket(context);
     };
 
     abort() {
