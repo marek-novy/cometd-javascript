@@ -14,5 +14,8 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/cometd/cometd-javascript.git"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
   }
 }
